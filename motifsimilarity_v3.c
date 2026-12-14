@@ -628,6 +628,88 @@ static void print_help(void)
 }
 
 /* MAIN PROGRAM */
+
+/* ------------------------------------------------------------------ */
+/* ADDED (v3.1): column statistic, reported alongside the cosine        */
+/* The matrices are aligned (every offset, both strands, best sum of    */
+/* per-column agreement), then each aligned column is tested for a      */
+/* base-frequency difference that is both larger than its own sampling  */
+/* error and large enough to matter:                                    */
+/*                                                                      */
+/*   z_j     = max_b |f1_jb - f2_jb| / sd,                              */
+/*             sd = sqrt(f(1-f) (1/N1 + 1/N2)), f pooled, N the counts  */
+/*   shift_j = max_b |f1_jb - f2_jb|                                    */
+/*                                                                      */
+/* The motifs differ when at least min_columns columns pass both. A     */
+/* cosine cutoff cannot do this: it merges motifs that differ at a few  */
+/* bases (ETS class I and class II) and splits replicates of the same   */
+/* motif when they are counted to different depths.                     */
+/* ------------------------------------------------------------------ */
+static void column_statistic(const char *file1, const char *file2, double z_cut, double shift_cut,
+                             short int min_columns, short int min_overlap)
+{
+    struct normalized_pwm a, b;
+    normalized_pwm_init(&a, "a", 1, 0.0);
+    normalized_pwm_init(&b, "b", 1, 0.0);
+    if (Load_pwm(&a, (char *)file1, 0) || Load_pwm(&b, (char *)file2, 0)) {
+        printf("\nColumn statistic: could not load the matrices as counts\n");
+        return;
+    }
+    short int best_off = 0, best_strand = 1, found = 0;
+    double best_agree = -1.0;
+    for (short int strand = 0; strand < 2; strand++)
+        for (short int off = -(short int)b.width + min_overlap; off <= a.width - min_overlap; off++) {
+            short int lo = off > 0 ? off : 0, hi = (off + b.width < a.width) ? off + b.width : a.width;
+            if (hi - lo < min_overlap) continue;
+            double agree = 0.0;
+            for (short int j = lo; j < hi; j++) {
+                double na = 0.0, nb = 0.0;
+                short int jb = strand ? (b.width - 1 - (j - off)) : (j - off);
+                for (short int r = 0; r < 4; r++) { na += a.fraction[r][j]; nb += b.fraction[r][jb]; }
+                if (na <= 0 || nb <= 0) continue;
+                for (short int r = 0; r < 4; r++) {
+                    short int rb = strand ? 3 - r : r;
+                    agree += (a.fraction[r][j] / na) * (b.fraction[rb][jb] / nb);
+                }
+            }
+            if (agree > best_agree) { best_agree = agree; best_off = off; best_strand = strand ? -1 : 1; found = 1; }
+        }
+    if (!found) {
+        printf("\nColumn statistic: overlap shorter than %i columns\n", min_overlap);
+        normalized_pwm_free(&a); normalized_pwm_free(&b);
+        return;
+    }
+    short int strand0 = best_strand < 0 ? 1 : 0;
+    short int lo = best_off > 0 ? best_off : 0;
+    short int hi = (best_off + b.width < a.width) ? best_off + b.width : a.width;
+    short int ncols = 0;
+    double max_z = 0.0, max_shift = 0.0;
+    for (short int j = lo; j < hi; j++) {
+        short int jb = strand0 ? (b.width - 1 - (j - best_off)) : (j - best_off);
+        double n1 = 0.0, n2 = 0.0;
+        for (short int r = 0; r < 4; r++) { n1 += a.fraction[r][j]; n2 += b.fraction[r][jb]; }
+        if (n1 <= 0 || n2 <= 0) continue;
+        double zc = 0.0, sh = 0.0;
+        for (short int r = 0; r < 4; r++) {
+            short int rb = strand0 ? 3 - r : r;
+            double f1 = a.fraction[r][j] / n1, f2 = b.fraction[rb][jb] / n2;
+            double f = (a.fraction[r][j] + b.fraction[rb][jb]) / (n1 + n2);
+            double sd = sqrt(f * (1.0 - f) * (1.0 / n1 + 1.0 / n2));
+            double d = f1 > f2 ? f1 - f2 : f2 - f1;
+            if (d > sh) sh = d;
+            if (sd > 0 && d / sd > zc) zc = d / sd;
+        }
+        if (zc > max_z) max_z = zc;
+        if (sh > max_shift) max_shift = sh;
+        if (zc >= z_cut && sh >= shift_cut) ncols++;
+    }
+    printf("\nColumn statistic (z >= %g, shift >= %g)\n", z_cut, shift_cut);
+    printf("differ\t%s\ncolumns_differing\t%i\nmax_z\t%.3f\nmax_shift\t%.3f\noverlap\t%i\noffset\t%i\nstrand\t%s\n",
+           ncols >= min_columns ? "yes" : "no", ncols, max_z, max_shift, hi - lo, best_off,
+           best_strand < 0 ? "-" : "+");
+    normalized_pwm_free(&a); normalized_pwm_free(&b);
+}
+
 int main(int argc, const char * argv[]) {
 
     long double t0 = time((void *)0);
@@ -875,6 +957,8 @@ int main(int argc, const char * argv[]) {
     }
 
     t1 = time((void *)0);
+    column_statistic(searchstring, tempstring, 4.0, 0.25, 1, 4);   /* ADDED (v3.1): both distances, always */
+
     printf ("\nTime: %ld seconds\n", (long) (t1 - t0));
 
     normalized_pwm_free(&qp);
